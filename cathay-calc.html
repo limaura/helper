@@ -15,36 +15,80 @@
         button:hover { background: #005638; }
         .result-box { margin-top: 20px; padding: 18px; background: #e8f5e9; border-radius: 8px; font-size: 15px; line-height: 1.7; border-left: 5px solid #00704A; }
         .highlight { color: #d32f2f; font-weight: bold; font-size: 20px; }
+        .note { margin-top: 14px; font-size: 12px; color: #777; line-height: 1.6; }
     </style>
 </head>
 <body>
 
 <div class="card">
     <h2>國泰證券保本試算器 📊</h2>
-    
+
     <label>1. 標的類型</label>
     <select id="stockType">
-        <option value="0.003">一般個股 (證交稅 0.3%)</option>
-        <option value="0.001">股票型 ETF (證交稅 0.1%)</option>
+        <option value="3">一般個股 (證交稅 0.3%)</option>
+        <option value="1">股票型 ETF (證交稅 0.1%)</option>
     </select>
 
-    <label>2. 累積總股數 (股)</label>
+    <label>2. 買進方式</label>
+    <select id="buyMode">
+        <option value="dca">定期定額 (每次扣款手續費 1 元)</option>
+        <option value="normal">一般下單 / 零股 (2.8 折，單筆最低 1 元)</option>
+    </select>
+
+    <label>3. 累積總股數 (股)</label>
     <input type="number" id="totalShares" placeholder="例如: 21 或 350">
 
-    <label>3. 成交均價 (元)</label>
+    <label>4. 成交均價 (元)</label>
     <input type="number" id="avgPrice" step="0.01" placeholder="例如: 80.71 或 105.5">
 
-    <label>4. 累積買進扣款次數 (次)</label>
+    <label>5. 累積買進次數 (次)</label>
     <input type="number" id="buyCount" value="1" placeholder="例如: 5">
 
     <button type="button" onclick="calculateBreakeven()">🎯 算出賣出保本價格</button>
 
     <div id="result" class="result-box" style="display:none;"></div>
+
+    <div class="note">
+        費率依國泰證券台股電子下單：牌告 0.1425% × 2.8 折，單筆最低 1 元，元以下無條件捨去；
+        定期定額買進每次 1 元（不限金額）；賣出一律依一般電子下單計算。
+        實際費用以國泰證券官網與成交明細為準。
+    </div>
 </div>
 
 <script>
+// ===== 國泰證券費率設定 =====
+const FEE_NUMERATOR = 399;      // 0.1425% × 0.28 = 0.0399% = 399 / 1,000,000
+const FEE_DENOMINATOR = 1000000;
+const MIN_FEE = 1;              // 單筆最低手續費 1 元
+const DCA_BUY_FEE = 1;          // 定期定額買進，每次 1 元
+
+// 一般下單手續費：元以下無條件捨去，最低 1 元
+function calcFee(amount) {
+    return Math.max(MIN_FEE, Math.floor(amount * FEE_NUMERATOR / FEE_DENOMINATOR));
+}
+
+// 證交稅：permille 為千分比（個股 3、ETF 1），元以下無條件捨去
+function calcTax(amount, permille) {
+    return Math.floor(amount * permille / 1000);
+}
+
+// 台股升降單位
+function tickSize(price, isEtf) {
+    if (isEtf) return price < 50 ? 0.01 : 0.05;
+    if (price < 10) return 0.01;
+    if (price < 50) return 0.05;
+    if (price < 100) return 0.1;
+    if (price < 500) return 0.5;
+    if (price < 1000) return 1;
+    return 5;
+}
+
+const round2 = x => Math.round(x * 100) / 100;
+
 function calculateBreakeven() {
-    const taxRate = parseFloat(document.getElementById('stockType').value);
+    const taxPermille = parseInt(document.getElementById('stockType').value);
+    const isEtf = taxPermille === 1;
+    const mode = document.getElementById('buyMode').value;
     const shares = parseFloat(document.getElementById('totalShares').value) || 0;
     const avgPrice = parseFloat(document.getElementById('avgPrice').value) || 0;
     const buyCount = parseInt(document.getElementById('buyCount').value) || 0;
@@ -54,28 +98,43 @@ function calculateBreakeven() {
         return;
     }
 
-    // 計算股票總價值與買进手續費（每次預設固定 1 元）
+    // ===== 買進成本 =====
     const totalBuyAmount = Math.round(shares * avgPrice);
-    const totalBuyFee = buyCount * 1; 
+    let totalBuyFee, buyFeeText;
+    if (mode === 'dca') {
+        totalBuyFee = buyCount * DCA_BUY_FEE;
+        buyFeeText = `定期定額 ${buyCount} 次 × ${DCA_BUY_FEE} 元`;
+    } else {
+        // 以每次平均成交金額估算單筆手續費
+        const perTrade = Math.round(totalBuyAmount / buyCount);
+        totalBuyFee = buyCount * calcFee(perTrade);
+        buyFeeText = `${buyCount} 筆 × 約 ${calcFee(perTrade)} 元（2.8 折，最低 1 元）`;
+    }
     const totalCost = totalBuyAmount + totalBuyFee;
 
-    // 反推賣出保本單價
-    // 賣出金額 * (1 - 賣出手續費率 - 證交稅率) >= 總成本
-    // 賣出手續費預設以國泰零股最低低消 1 元或 2.8 折計算
-    const discountFeeRate = 0.001425 * 0.28;
-    const netFactor = 1 - discountFeeRate - taxRate;
-    
-    let minSellAmount = totalCost / netFactor;
-    let minSellPrice = minSellAmount / shares;
+    // ===== 賣出淨收入（扣手續費與證交稅）=====
+    const netProceeds = price => {
+        const amount = Math.round(shares * price);
+        return amount - calcFee(amount) - calcTax(amount, taxPermille);
+    };
 
-    // 計算賣出時的手續費，若小於 1 元則以低消 1 元校正
-    let estimatedSellFee = Math.floor(minSellAmount * discountFeeRate);
-    if (estimatedSellFee < 1) {
-        minSellAmount = (totalCost + 1) / (1 - taxRate);
-        minSellPrice = minSellAmount / shares;
+    // 理論保本價（精確到 0.01 元）：由成本反推下界後逐分往上找
+    let minPrice = Math.max(0.01, Math.floor(totalCost / shares * 100) / 100);
+    for (let i = 0; i < 2000000 && netProceeds(minPrice) < totalCost; i++) {
+        minPrice = round2(minPrice + 0.01);
     }
 
-    const requiredGainPct = ((minSellPrice - avgPrice) / avgPrice) * 100;
+    // 實際可掛單的最低保本價（需符合升降單位）
+    let tick = tickSize(minPrice, isEtf);
+    let orderPrice = round2(Math.ceil(minPrice / tick - 1e-9) * tick);
+    for (let i = 0; i < 1000 && netProceeds(orderPrice) < totalCost; i++) {
+        orderPrice = round2(orderPrice + tickSize(orderPrice, isEtf));
+    }
+
+    const sellAmount = Math.round(shares * orderPrice);
+    const sellFee = calcFee(sellAmount);
+    const sellTax = calcTax(sellAmount, taxPermille);
+    const requiredGainPct = ((orderPrice - avgPrice) / avgPrice) * 100;
 
     const resultDiv = document.getElementById('result');
     resultDiv.style.display = 'block';
@@ -83,11 +142,15 @@ function calculateBreakeven() {
         <strong>📊 試算結果彙整：</strong><br>
         📦 累積總股數：<b>${shares.toLocaleString()}</b> 股<br>
         📉 成交均價：<b>${avgPrice.toFixed(2)}</b> 元<br>
-        🧾 買進手續費：<b>${totalBuyFee}</b> 元 (扣款 ${buyCount} 次 × 1元)<br>
-        💰 總投入總成本：<b>${totalCost.toLocaleString()}</b> 元<br>
+        🧾 買進手續費：<b>${totalBuyFee}</b> 元 (${buyFeeText})<br>
+        💰 總投入成本：<b>${totalCost.toLocaleString()}</b> 元<br>
         <hr style="border:0; border-top:1px dashed #aaa; margin:10px 0;">
-        🎯 賣出保本單價：<span class="highlight">${minSellPrice.toFixed(2)} 元</span><br>
-        📈 股價需上漲：<b>+${requiredGainPct.toFixed(2)}%</b>
+        🎯 賣出保本單價：<span class="highlight">${orderPrice.toFixed(2)} 元</span><br>
+        📈 股價需上漲：<b>+${requiredGainPct.toFixed(2)}%</b><br>
+        <small>
+        賣出金額 ${sellAmount.toLocaleString()} 元，手續費 ${sellFee} 元，證交稅 ${sellTax} 元<br>
+        （不考慮升降單位的理論保本價：${minPrice.toFixed(2)} 元）
+        </small>
     `;
 }
 </script>
